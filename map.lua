@@ -559,6 +559,45 @@ function pfMap:ShowTooltip(meta, tooltip)
   tooltip:Show()
 end
 
+-- Some areas have two maps with the same area ID: the dungeon and the cave or
+-- ruins in front of it. pfDB["sharedmaps"] has both sizes, the name of the
+-- outside map and, by coordinate, the map a spot belongs to (1 dungeon,
+-- 2 outside). Spots that are not listed are drawn on both.
+function pfMap:IsOnOtherMap(map, x, y, inside)
+  local shared = pfDB["sharedmaps"] and pfDB["sharedmaps"][map]
+  if not shared then return nil end
+
+  local side = shared["coords"][floor(x * 10 + 0.5) * 10000 + floor(y * 10 + 0.5)]
+  return side and side ~= (inside and 1 or 2)
+end
+
+-- Tells which of the two maps the World Map shows; nil for all other areas.
+function pfMap:GetSharedMapName(map)
+  if not pfDB["sharedmaps"] or not pfDB["sharedmaps"][map] then return nil end
+  return (GetMapInfo())
+end
+
+function pfMap:IsDungeonMapShown(map)
+  local name = pfMap:GetSharedMapName(map)
+  return name and name ~= pfDB["sharedmaps"][map]["outsidemap"]
+end
+
+-- Walking through a dungeon portal does not change the area ID, so select the
+-- map again here and use the size that belongs to it.
+function pfMap:UpdateSharedMaps()
+  local inside = IsInInstance() and true or false
+  if not pfDB["sharedmaps"] or pfMap.insideInstance == inside then return end
+  pfMap.insideInstance = inside
+
+  for id, shared in pairs(pfDB["sharedmaps"]) do
+    minimap_sizes[id] = inside and shared["inside"] or shared["outside"]
+  end
+
+  if not WorldMapFrame:IsShown() then SetMapToCurrentZone() end
+  pfMap.lastRouteMap = nil
+  pfMap.queue_update = GetTime()
+end
+
 function pfMap:GetMapNameByID(id)
   id = tonumber(id)
   return pfDB["zones"]["loc"][id] or nil
@@ -1679,6 +1718,7 @@ function pfMap:UpdateNodes()
           and not pfMap:IsVisitedCityPosition(map, x, y)
         hidden = hidden or (pfQuest_config["showcluster"] == "0" and routeNode.cluster)
         hidden = hidden or (pfQuest_config["showspawn"] == "0" and not routeNode.texture)
+        hidden = hidden or pfMap:IsOnOtherMap(map, x, y, pfMap.insideInstance)
         if routeEligible and not hidden then
           pfQuest.route:AddPoint({ x, y, routeNode })
         end
@@ -1731,6 +1771,7 @@ function pfMap:UpdateNodes()
 
   -- refresh all nodes
   local n_pins, n_skipped = 0, 0
+  local dungeonMap = pfMap:IsDungeonMapShown(map)
   -- hoist map dimensions: same for every pin this call, and if the map
   -- is resized between calls the new values will invalidate cached px/py.
   local mapW = WorldMapButton:GetWidth()
@@ -1838,6 +1879,9 @@ function pfMap:UpdateNodes()
             or not IsExploredPosition(exploredBounds, x, y))
           and not pfMap:IsVisitedCityPosition(map, x, y) then
           pfMap.pins[i]:Hide()
+        -- hide pins of the other map with this area ID
+        elseif pfMap:IsOnOtherMap(map, x, y, dungeonMap) then
+          pfMap.pins[i]:Hide()
         -- hide cluster nodes if set
         elseif pfQuest_config["showcluster"] == "0" and pfMap.pins[i].cluster then
           pfMap.pins[i]:Hide()
@@ -1887,6 +1931,7 @@ function pfMap:UpdateNodes()
 
   -- record which zone was rendered so WORLD_MAP_UPDATE can skip no-op opens
   pfMap.lastUpdateZone = map
+  pfMap.lastUpdateShared = pfMap:GetSharedMapName(map)
   pfMap.dirtyMaps[map] = nil
   -- map has fully rendered; subsequent zone changes are deliberate user actions
   pfMap.mapJustOpened = nil
@@ -1902,6 +1947,7 @@ function pfMap:UpdateMinimap()
     return
   end
   pfMap.minimapDisabled = nil
+  pfMap:UpdateSharedMaps()
   if this.minimapAppearanceSeen ~= pfMap.minimapSettingsRevision then
     this.minimapAppearanceSeen = pfMap.minimapSettingsRevision
     this.minimapTick, this.minimapAnchorAt, this.xPlayer = nil, nil, nil
@@ -2075,6 +2121,7 @@ function pfMap:UpdateMinimap()
 
         local isVisible = math.abs(xPos) <= visibleHalfWidth
           and math.abs(yPos) <= visibleHalfHeight
+          and not pfMap:IsOnOtherMap(mapID, x, y, pfMap.insideInstance)
 
         if not isVisible then
           -- Keep the visible-pin pool compact; remaining old pins are hidden
@@ -2281,7 +2328,8 @@ pfMap:SetScript("OnEvent", function()
         pfQuest.route.lastDrawNode = nil
       end
       pfMap.queue_update = GetTime()
-    elseif newzone ~= pfMap.lastUpdateZone then
+    elseif newzone ~= pfMap.lastUpdateZone
+      or pfMap:GetSharedMapName(newzone) ~= pfMap.lastUpdateShared then
       -- deliberate zone change: update immediately, no debounce
       pfMap.queue_update = nil
       pfMap:UpdateNodes()
